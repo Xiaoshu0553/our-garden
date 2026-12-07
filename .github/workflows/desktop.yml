@@ -21,7 +21,7 @@ concurrency:
 jobs:
   android:
     name: Android APK
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -31,8 +31,11 @@ jobs:
         with:
           node-version: '24'
           package-manager-cache: false
-      - name: Install Android platform and build tools
-        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.1'
+      - name: Check Android build environment
+        run: |
+          test -r "$ANDROID_HOME/platforms/android-35/android.jar"
+          test -x "$ANDROID_HOME/build-tools/35.0.1/aapt2"
+          test -x "$JAVA_HOME_17_X64/bin/javac"
       - name: Build and verify APK with the release certificate
         env:
           ANDROID_SIGNING_KEY_BASE64: ${{ secrets.ANDROID_SIGNING_KEY_BASE64 }}

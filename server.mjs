@@ -11,6 +11,7 @@ import { archivesFor, archiveFor, unlinkGarden } from './lib/archives.mjs';
 import { createTalkHandler, listTalks } from './lib/talks.mjs';
 import { createDesktopDownloads, createDesktopReleases } from './lib/desktop-releases.mjs';
 import { createApplicationReleases, latestReleasePage } from './lib/application-releases.mjs';
+import { createReleaseMirror, versionedDownload } from './lib/release-mirror.mjs';
 import releaseContract from './lib/release-contract.cjs';
 import {
   HttpError, RateLimiter, assertKeys, equalTokens, hashPassword, resourceUrl,
@@ -65,6 +66,12 @@ function noCache(response) {
   response.setHeader('Cache-Control', 'no-store');
   response.setHeader('Pragma', 'no-cache');
   response.setHeader('Vary', 'Cookie');
+}
+
+function redirectDownload(response, location) {
+  if (response.destroyed) return;
+  response.writeHead(302, { Location: location, 'Cache-Control': 'no-store' });
+  response.end();
 }
 
 function json(response, status, value) {
@@ -254,14 +261,23 @@ export function createApp(options = {}) {
   const companion = createCompanion({ db, project, users, getSession, requireAuth, requireMutation, requestBody, json });
   const handleTalks = createTalkHandler({ db, uuidPattern, requireAuth, requireMutation, requestBody, json, changed: companion.changed });
   const legacyReleases = createDesktopReleases({ filename: join(dataDir, 'desktop-release.json'), changed: releaseChanged, pollMs: options.releasePollMs ?? 5000 });
+  const releaseMirror = createReleaseMirror({
+    directory: join(dataDir, 'release-assets'),
+    enabled: options.githubReleaseMirror ?? false,
+    fetchAsset: options.githubReleaseAssetFetch,
+    maximumBytes: options.githubReleaseMirrorBytes,
+    retainedVersions: options.githubReleaseMirrorVersions,
+  });
   const releases = createApplicationReleases({
     filename: join(dataDir, 'release.json'),
     enabled: options.githubReleaseSync ?? Boolean(options.githubReleaseFetch),
     fetchRelease: options.githubReleaseFetch,
     legacy: legacyRelease,
     changed: releaseChanged,
+    synced: release => { void releaseMirror.sync(release); },
     pollMs: options.githubReleasePollMs,
   });
+  void releaseMirror.sync(releases.current());
   const desktopDownloadUrl = createDesktopDownloads(options.desktopReleaseFetch);
   let lastAnnouncedVersion = (releases.current() ? desktopRelease() : legacyRelease())?.version ?? null;
 
@@ -632,18 +648,24 @@ export function createApp(options = {}) {
         if (request.method !== 'GET') throw new HttpError(405, '这个接口只支持读取。');
         return json(response, 200, { ok: true });
       }
+      if (pathname.startsWith('/download/releases/')) {
+        const asset = versionedDownload(pathname);
+        if (!asset) throw new HttpError(404, '找不到这个版本的安装包。');
+        if (!['GET', 'HEAD'].includes(request.method)) throw new HttpError(405, '这个地址不支持当前操作。');
+        if (await releaseMirror.serve(request, response, asset.version, asset.target, { immutable: true })) return;
+        return redirectDownload(response, asset.official);
+      }
       const downloadTarget = downloadRoutes.get(pathname);
       if (downloadTarget) {
         if (!['GET', 'HEAD'].includes(request.method)) throw new HttpError(405, '这个地址不支持当前操作。');
         const unified = await releases.refresh();
-        const location = downloadTarget === 'android'
-          ? unified?.assets.android.url ?? latestReleasePage
-          : unified ? desktopRelease().assets[downloadTarget].url : await desktopDownloadUrl(downloadTarget);
-        if (!response.destroyed) {
-          response.writeHead(302, { Location: location, 'Cache-Control': 'no-store' });
-          response.end();
+        const release = downloadTarget === 'android' ? unified : unified && desktopRelease();
+        if (release) {
+          if (await releaseMirror.serve(request, response, release.version, downloadTarget)) return;
+          return redirectDownload(response, release.assets[downloadTarget].url);
         }
-        return;
+        const location = downloadTarget === 'android' ? latestReleasePage : await desktopDownloadUrl(downloadTarget);
+        return redirectDownload(response, location);
       }
       if (pathname === '/api' || pathname.startsWith('/api/')) return api(request, response, pathname);
       return staticFile(request, response, pathname);
@@ -666,7 +688,7 @@ export function createApp(options = {}) {
   server.db = db;
   server.garden = { dataDir, publicDir, publicOrigin, cookieSecure };
   const close = server.close.bind(server);
-  server.close = (...args) => { releases.close(); legacyReleases.close(); companion.close(); return close(...args); };
+  server.close = (...args) => { releases.close(); legacyReleases.close(); releaseMirror.close(); companion.close(); return close(...args); };
   server.once('close', () => db.close());
   return server;
 }
@@ -675,7 +697,12 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
   const port = Number(process.env.PORT ?? 3000);
   const host = process.env.HOST ?? '127.0.0.1';
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('PORT 必须是 1 到 65535 之间的整数。');
-  const app = createApp({ githubReleaseSync: environmentBoolean(process.env.GITHUB_RELEASE_SYNC, true) });
+  const app = createApp({
+    githubReleaseSync: environmentBoolean(process.env.GITHUB_RELEASE_SYNC, true),
+    githubReleaseMirror: environmentBoolean(process.env.GITHUB_RELEASE_MIRROR),
+    githubReleaseMirrorBytes: process.env.GITHUB_RELEASE_MIRROR_MAX_BYTES ? Number(process.env.GITHUB_RELEASE_MIRROR_MAX_BYTES) : undefined,
+    githubReleaseMirrorVersions: process.env.GITHUB_RELEASE_MIRROR_RETAINED_VERSIONS ? Number(process.env.GITHUB_RELEASE_MIRROR_RETAINED_VERSIONS) : undefined,
+  });
   app.listen(port, host, () => console.log(`小家已启动：http://${host.includes(':') ? `[${host}]` : host}:${port}`));
   app.on('error', (error) => { console.error('小家启动失败：', error.code ?? error.name); process.exitCode = 1; });
   let shuttingDown = false;

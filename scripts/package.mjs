@@ -5,7 +5,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-const files = ['package.json', 'server.mjs', 'lib', 'public', 'scripts', 'deploy',
+const files = ['package.json', 'server.mjs', 'lib', 'public', 'scripts', 'deploy', 'android',
   'test', 'Dockerfile', 'compose.yaml', 'README.md', 'DEPLOYMENT.md', 'COMPANION.md', 'docs', '.github',
   'desktop/package.json', 'desktop/pnpm-lock.yaml', 'desktop/core.cjs', 'desktop/main.cjs', 'desktop/preload.cjs', 'desktop/updates.cjs', 'desktop/test',
   '.dockerignore', '.gitignore', '.gitattributes'];

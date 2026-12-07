@@ -1,12 +1,13 @@
-name: Desktop installers
+name: Android and desktop installers
 
 on:
   push:
     branches: ['release/**']
+    tags: ['v*']
   workflow_dispatch:
     inputs:
       prepare_release:
-        description: Prepare a draft release after native checks pass
+        description: Prepare a draft release after installer checks pass
         type: boolean
         default: true
 
@@ -18,6 +19,40 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  android:
+    name: Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Install Android platform and build tools
+        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.1'
+      - name: Build and verify APK with the release certificate
+        env:
+          ANDROID_SIGNING_KEY_BASE64: ${{ secrets.ANDROID_SIGNING_KEY_BASE64 }}
+          ANDROID_SIGNING_PASSWORD: ${{ secrets.ANDROID_SIGNING_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$ANDROID_SIGNING_KEY_BASE64" && test -n "$ANDROID_SIGNING_PASSWORD"
+          umask 077
+          key="$RUNNER_TEMP/garden-signing.p12"
+          trap 'rm -f -- "$key"' EXIT
+          printf '%s' "$ANDROID_SIGNING_KEY_BASE64" | base64 --decode > "$key"
+          JAVA_HOME="$JAVA_HOME_17_X64" ANDROID_SIGNING_KEYSTORE="$key" node scripts/build-android.mjs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: installers-android
+          path: .local/android/*.apk
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
   native:
     name: ${{ matrix.name }}
     strategy:
@@ -115,8 +150,8 @@ jobs:
           retention-days: 14
 
   draft:
-    name: Prepare verified draft release
-    needs: native
+    name: Publish verified installers
+    needs: [native, android]
     if: github.event_name == 'push' || inputs.prepare_release
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -140,17 +175,25 @@ jobs:
         run: |
           version=$(node -p "require('./desktop/package.json').version")
           node scripts/package.mjs --output ".local/release/Garden-Companion-$version-source.tar.gz"
-          node scripts/desktop-release.mjs .local/release
-      - name: Upload draft, preserving final publication for review
+          node scripts/desktop-release.mjs .local/release --android
+      - name: Upload installers and publish version tags
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           version=$(node -p "require('./desktop/package.json').version")
-          if gh release view "v$version" --json isDraft >/dev/null 2>&1; then
-            test "$(gh release view "v$version" --json isDraft --jq .isDraft)" = true
-            gh release edit "v$version" --target "$GITHUB_SHA" --notes-file "docs/releases/$version.md"
-          else
-            gh release create "v$version" --draft --target "$GITHUB_SHA" --title "小花园桌宠 $version · Windows / macOS" --notes-file "docs/releases/$version.md"
+          tag="v$version"
+          if [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF_NAME" != "$tag" ]]; then
+            echo "Tag $GITHUB_REF_NAME does not match package version $version" >&2
+            exit 1
           fi
-          gh release upload "v$version" --clobber .local/release/*.exe .local/release/*.dmg .local/release/*source.tar.gz .local/release/SHA256SUMS.txt .local/release/desktop-release.json ".local/release/verification-$version.json"
+          if gh release view "$tag" --json isDraft >/dev/null 2>&1; then
+            test "$(gh release view "$tag" --json isDraft --jq .isDraft)" = true
+            gh release edit "$tag" --target "$GITHUB_SHA" --notes-file "docs/releases/$version.md"
+          else
+            gh release create "$tag" --draft --target "$GITHUB_SHA" --title "小花园 $version · Android / Windows / macOS" --notes-file "docs/releases/$version.md"
+          fi
+          gh release upload "$tag" --clobber .local/release/*.apk .local/release/*.exe .local/release/*.dmg .local/release/*source.tar.gz .local/release/SHA256SUMS.txt .local/release/release.json .local/release/desktop-release.json ".local/release/verification-$version.json"
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            gh release edit "$tag" --draft=false --latest
+          fi

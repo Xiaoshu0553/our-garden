@@ -15,6 +15,15 @@ const bytes = Buffer.from('a verified installer fixture\n'.repeat(1000));
 function manifest(version = '0.4.0') {
   return {schemaVersion:1, version, publishedAt:'2026-11-13T00:00:00.000Z', notes:'修复共同目标与解绑。', assets:Object.fromEntries(Object.entries(contract.assetSuffixes).map(([key,suffix])=>[key,{url:`${contract.source}/releases/download/v${version}/Garden-Companion-${version}-${suffix}`,size:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex')}]))};
 }
+function unifiedManifest(version) {
+  const release = manifest(version);
+  release.assets.android = {
+    url: `${contract.source}/releases/download/v${version}/Cyber-Home-Android-${version}.apk`,
+    size: bytes.length,
+    sha256: createHash('sha256').update(bytes).digest('hex'),
+  };
+  return release;
+}
 async function directory(t, cleanup = true) {
   const path = await mkdtemp(join(tmpdir(),'garden-update-'));
   if (cleanup) t.after(async()=>{const inside=relative(resolve(tmpdir()),resolve(path));assert.ok(inside&&!inside.startsWith('..')&&!isAbsolute(inside));await rm(path,{recursive:true,force:true});});
@@ -89,10 +98,145 @@ test('更新发布接口可匿名读取，发布新版本经 SSE 提醒，不含
   await writeFile(join(dir,'desktop-release.json'),'{}');assert.equal((await fetch(origin+'/api/desktop/release')).status,503);
 });
 
+test('网页桌宠下载按平台跳转到 GitHub 最新版，清单失效时回到发布页', async t => {
+  const dir = await directory(t, false);
+  await writeFile(join(dir, 'desktop-release.json'), JSON.stringify(manifest('0.3.0')));
+  let latest = manifest('0.4.0');
+  const upstreamRequests = [];
+  const server = createApp({
+    dataDir: dir,
+    desktopReleaseFetch: async url => {
+      upstreamRequests.push(url);
+      return Response.json(latest);
+    },
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(async () => {
+    const closed = once(server, 'close');
+    server.close();
+    server.closeAllConnections();
+    await closed;
+    await rm(dir, { recursive: true, force: true });
+  });
+  t.mock.timers.enable({ apis: ['Date'] });
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const download = (platform, method = 'HEAD') => fetch(`${base}/download/${platform}`, { method, redirect: 'manual' });
+  const platforms = { windows: 'win32-x64', 'mac-apple-silicon': 'darwin-arm64', 'mac-intel': 'darwin-x64' };
+  await Promise.all(Object.entries(platforms).map(async ([platform, key]) => {
+    const response = await download(platform);
+    assert.equal(response.status, 302);
+    assert.equal(response.headers.get('location'), latest.assets[key].url);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+  }));
+  const releasePage = `${contract.source}/releases/latest`;
+  const manifestUrl = `${releasePage}/download/desktop-release.json`;
+  assert.deepEqual(upstreamRequests, [manifestUrl]);
+
+  latest = manifest('0.5.0');
+  t.mock.timers.tick(5 * 60_000);
+  const nextVersion = await download('windows', 'GET');
+  assert.equal(nextVersion.headers.get('location'), latest.assets['win32-x64'].url);
+  assert.equal(await nextVersion.text(), '');
+
+  latest.assets['win32-x64'].url = 'https://example.invalid/installer.exe';
+  t.mock.timers.tick(5 * 60_000);
+  assert.equal((await download('windows')).headers.get('location'), releasePage);
+  assert.equal((await download('mac-intel')).headers.get('location'), releasePage);
+  assert.equal((await download('windows', 'POST')).status, 405);
+  assert.deepEqual(upstreamRequests, [manifestUrl, manifestUrl, manifestUrl]);
+
+  latest = manifest('0.5.1');
+  t.mock.timers.tick(30_000);
+  assert.equal((await download('windows')).headers.get('location'), latest.assets['win32-x64'].url);
+  assert.equal((await (await fetch(`${base}/api/desktop/release`)).json()).release.version, '0.3.0');
+});
+
 test('发布工具原子写入，并拒绝降级或同版本替换安装包',async t=>{
   const dir=await directory(t),input=join(dir,'incoming.json'),destination=join(dir,'published');
   const publish=()=>spawnSync(process.execPath,['scripts/publish-update.mjs',input],{cwd:resolve(import.meta.dirname,'..'),env:{...process.env,DATA_DIR:destination},encoding:'utf8'});
   await writeFile(input,JSON.stringify(manifest()));assert.equal(publish().status,0);assert.equal(JSON.parse(await readFile(join(destination,'desktop-release.json'),'utf8')).version,'0.4.0');
   await writeFile(input,JSON.stringify(manifest('0.3.0')));assert.equal(publish().status,1);
   const changed=manifest();changed.assets['win32-x64'].size++;await writeFile(input,JSON.stringify(changed));assert.equal(publish().status,1);
+});
+
+test('GitHub 清单同步统一网页下载、Android 更新和旧桌宠更新，并在故障后继续使用缓存', async t => {
+  const dir = await directory(t, false);
+  const upstream = [];
+  const servers = [];
+  let latest = unifiedManifest('0.4.5');
+  let offline = false;
+  async function start() {
+    const server = createApp({ dataDir: dir, githubReleaseFetch: async url => {
+      upstream.push(url);
+      if (offline) throw new Error('offline');
+      return Response.json(latest);
+    } });
+    servers.push(server);
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    return `http://127.0.0.1:${server.address().port}`;
+  }
+  async function close(server) {
+    if (!server.listening) return;
+    const closed = once(server, 'close');
+    server.close();
+    server.closeAllConnections();
+    await closed;
+  }
+  t.after(async () => {
+    await Promise.all(servers.map(close));
+    const inside = relative(resolve(tmpdir()), resolve(dir));
+    assert.ok(inside && !inside.startsWith('..') && !isAbsolute(inside));
+    await rm(dir, { recursive: true, force: true });
+  });
+  t.mock.timers.enable({ apis: ['Date'] });
+  await writeFile(join(dir, 'desktop-release.json'), JSON.stringify(manifest('0.4.4')));
+  let base = await start();
+  const read = async path => {
+    const response = await fetch(base + path);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    return (await response.json()).release;
+  };
+  const download = async (path, target, release) => {
+    const response = await fetch(`${base}/download/${path}`, { method: 'HEAD', redirect: 'manual' });
+    assert.equal(response.status, 302);
+    assert.equal(response.headers.get('location'), release.assets[target].url);
+  };
+
+  const first = latest;
+  const [unified, desktop, android] = await Promise.all([
+    read('/api/release'), read('/api/desktop/release'), read('/api/android/release'),
+    download('android', 'android', first), download('windows-portable', 'win32-x64-portable', first),
+    download('mac-intel', 'darwin-x64', first),
+  ]);
+  assert.deepEqual(unified, first);
+  assert.deepEqual(desktop, manifest('0.4.5'));
+  const { assets, ...info } = first;
+  assert.deepEqual(android, { ...info, asset: assets.android });
+  assert.deepEqual(upstream, [`${contract.source}/releases/latest/download/release.json`]);
+  assert.deepEqual(JSON.parse(await readFile(join(dir, 'release.json'), 'utf8')), first);
+
+  latest = unifiedManifest('0.4.6');
+  latest.assets.android.url = 'https://example.invalid/Cyber-Home-Android-0.4.6.apk';
+  t.mock.timers.tick(5 * 60_000);
+  assert.deepEqual(await read('/api/release'), first);
+  latest = unifiedManifest('0.4.4');
+  t.mock.timers.tick(30_000);
+  assert.deepEqual(await read('/api/release'), first);
+  latest = unifiedManifest('0.4.5');
+  latest.assets.android.size++;
+  t.mock.timers.tick(30_000);
+  assert.deepEqual(await read('/api/release'), first);
+
+  latest = unifiedManifest('0.4.6');
+  t.mock.timers.tick(30_000);
+  assert.deepEqual(await read('/api/release'), latest);
+  await close(servers[0]);
+  offline = true;
+  base = await start();
+  assert.deepEqual(await read('/api/release'), latest);
+  await download('android', 'android', latest);
+  assert.deepEqual(await read('/api/desktop/release'), manifest('0.4.6'));
 });

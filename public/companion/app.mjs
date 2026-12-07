@@ -376,6 +376,8 @@ transport = await createTransport(event => {
   if (event.type === 'show-updates') { page('settings'); document.getElementById('software-update')?.scrollIntoView({block:'center'}); }
   if (event.type === 'connection-changed' && event.data?.sourceId !== state.info.windowId) reinitialize();
 });
+const previewDownload = document.getElementById('preview-download');
+if (previewDownload) previewDownload.hidden = transport.desktop;
 await reinitialize();
 window.addEventListener('online', () => sync().then(flushQueue));
 setInterval(() => { if (state.user) sync().then(() => { if (!state.offline) flushQueue(); }); }, 15000);

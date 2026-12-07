@@ -1,6 +1,6 @@
 {
   "name": "our-little-garden",
-  "version": "0.4.4",
+  "version": "0.4.5",
   "private": true,
   "type": "module",
   "description": "两个人一起种下想法、探索计划与共同目标的私有小院",
@@ -11,6 +11,7 @@
     "test": "node --test test/*.test.mjs",
     "accounts": "node scripts/accounts.mjs",
     "backup": "node scripts/backup.mjs",
-    "package": "node scripts/package.mjs"
+    "package": "node scripts/package.mjs",
+    "android:build": "node scripts/build-android.mjs"
   }
 }

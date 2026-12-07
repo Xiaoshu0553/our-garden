@@ -8,7 +8,10 @@ import { openDatabase, transaction } from './lib/db.mjs';
 import { createCompanion } from './lib/companion.mjs';
 import { createInvitation, gardenFor, joinGarden, registerAccount } from './lib/gardens.mjs';
 import { archivesFor, archiveFor, unlinkGarden } from './lib/archives.mjs';
-import { createDesktopReleases } from './lib/desktop-releases.mjs';
+import { createTalkHandler, listTalks } from './lib/talks.mjs';
+import { createDesktopDownloads, createDesktopReleases } from './lib/desktop-releases.mjs';
+import { createApplicationReleases, latestReleasePage } from './lib/application-releases.mjs';
+import releaseContract from './lib/release-contract.cjs';
 import {
   HttpError, RateLimiter, assertKeys, equalTokens, hashPassword, resourceUrl,
   reviewDate, secretToken, textField, tokenHash, validateName, validatePassword, verifyPassword,
@@ -26,6 +29,13 @@ const tasksRoute = new RegExp(`^/api/projects/(${uuidPattern})/tasks$`, 'i');
 const taskRoute = new RegExp(`^/api/projects/(${uuidPattern})/tasks/(${uuidPattern})$`, 'i');
 const notesRoute = new RegExp(`^/api/projects/(${uuidPattern})/notes$`, 'i');
 const noteRoute = new RegExp(`^/api/projects/(${uuidPattern})/notes/(${uuidPattern})$`, 'i');
+const downloadRoutes = new Map([
+  ['/download/windows', 'win32-x64'],
+  ['/download/windows-portable', 'win32-x64-portable'],
+  ['/download/mac-apple-silicon', 'darwin-arm64'],
+  ['/download/mac-intel', 'darwin-x64'],
+  ['/download/android', 'android'],
+]);
 
 function environmentBoolean(value, fallback = false) {
   if (value === undefined || value === '') return fallback;
@@ -242,15 +252,57 @@ export function createApp(options = {}) {
   }
 
   const companion = createCompanion({ db, project, users, getSession, requireAuth, requireMutation, requestBody, json });
-  const releases = createDesktopReleases({ filename: join(dataDir,'desktop-release.json'), changed: version => companion.release(version), pollMs: options.releasePollMs ?? 5000 });
+  const handleTalks = createTalkHandler({ db, uuidPattern, requireAuth, requireMutation, requestBody, json, changed: companion.changed });
+  const legacyReleases = createDesktopReleases({ filename: join(dataDir, 'desktop-release.json'), changed: releaseChanged, pollMs: options.releasePollMs ?? 5000 });
+  const releases = createApplicationReleases({
+    filename: join(dataDir, 'release.json'),
+    enabled: options.githubReleaseSync ?? Boolean(options.githubReleaseFetch),
+    fetchRelease: options.githubReleaseFetch,
+    legacy: legacyRelease,
+    changed: releaseChanged,
+    pollMs: options.githubReleasePollMs,
+  });
+  const desktopDownloadUrl = createDesktopDownloads(options.desktopReleaseFetch);
+  let lastAnnouncedVersion = (releases.current() ? desktopRelease() : legacyRelease())?.version ?? null;
+
+  function legacyRelease() {
+    try { return legacyReleases.current(); }
+    catch { return null; }
+  }
+
+  function desktopRelease() {
+    const unified = releases.current();
+    if (!unified) return legacyReleases.current();
+    const legacy = legacyRelease();
+    return legacy && releaseContract.compareVersions(legacy.version, unified.version) > 0
+      ? legacy : releaseContract.desktopRelease(unified);
+  }
+
+  function releaseChanged() {
+    const version = (releases.current() ? desktopRelease() : legacyRelease())?.version;
+    if (version && version !== lastAnnouncedVersion) {
+      lastAnnouncedVersion = version;
+      companion.release(version);
+    }
+  }
 
   async function api(request, response, pathname) {
     noCache(response);
     const method = request.method;
     const session = getSession(request);
-    if (pathname === '/api/desktop/release' && method === 'GET') return json(response, 200, { release: releases.current() });
+    if (pathname === '/api/desktop/release' && method === 'GET') {
+      await releases.refresh();
+      return json(response, 200, { release: desktopRelease() });
+    }
+    if (pathname === '/api/android/release' && method === 'GET') {
+      return json(response, 200, { release: releaseContract.androidRelease(await releases.refresh()) });
+    }
+    if (pathname === '/api/release' && method === 'GET') {
+      return json(response, 200, { release: await releases.refresh() });
+    }
     if (pathname === '/api/auth/state' && method === 'GET') return json(response, 200, authState(session));
     if (pathname.startsWith('/api/companion/')) return companion.handle(request, response, pathname, session);
+    if (pathname === '/api/talks' || pathname.startsWith('/api/talks/')) return handleTalks(request, response, pathname, session);
 
     if (pathname === '/api/auth/register' && method === 'POST') {
       sameOrigin(request);
@@ -366,7 +418,10 @@ export function createApp(options = {}) {
     if (pathname === '/api/state' && method === 'GET') {
       requireAuth(session);
       const ids = db.prepare('SELECT id FROM projects WHERE garden_id = ? ORDER BY updated_at DESC, id').all(session.garden_id);
-      return json(response, 200, { users: users(session.garden_id), garden: gardenFor(db, session.id), archives: archivesFor(db, session.id), projects: ids.map((item) => project(item.id, session.garden_id)) });
+      return json(response, 200, {
+        users: users(session.garden_id), garden: gardenFor(db, session.id), archives: archivesFor(db, session.id),
+        projects: ids.map((item) => project(item.id, session.garden_id)), talks: listTalks(db, session.garden_id),
+      });
     }
 
     if (pathname === '/api/projects' && method === 'POST') {
@@ -528,6 +583,7 @@ export function createApp(options = {}) {
   const mimeTypes = {
     '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
     '.mjs': 'text/javascript; charset=utf-8', '.json': 'application/json; charset=utf-8', '.svg': 'image/svg+xml',
+    '.webmanifest': 'application/manifest+json; charset=utf-8',
     '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.avif': 'image/avif',
     '.gif': 'image/gif', '.ico': 'image/x-icon', '.woff': 'font/woff', '.woff2': 'font/woff2',
     '.mp3': 'audio/mpeg', '.ogg': 'audio/ogg', '.txt': 'text/plain; charset=utf-8',
@@ -576,6 +632,19 @@ export function createApp(options = {}) {
         if (request.method !== 'GET') throw new HttpError(405, '这个接口只支持读取。');
         return json(response, 200, { ok: true });
       }
+      const downloadTarget = downloadRoutes.get(pathname);
+      if (downloadTarget) {
+        if (!['GET', 'HEAD'].includes(request.method)) throw new HttpError(405, '这个地址不支持当前操作。');
+        const unified = await releases.refresh();
+        const location = downloadTarget === 'android'
+          ? unified?.assets.android.url ?? latestReleasePage
+          : unified ? desktopRelease().assets[downloadTarget].url : await desktopDownloadUrl(downloadTarget);
+        if (!response.destroyed) {
+          response.writeHead(302, { Location: location, 'Cache-Control': 'no-store' });
+          response.end();
+        }
+        return;
+      }
       if (pathname === '/api' || pathname.startsWith('/api/')) return api(request, response, pathname);
       return staticFile(request, response, pathname);
     })().catch((error) => {
@@ -597,7 +666,7 @@ export function createApp(options = {}) {
   server.db = db;
   server.garden = { dataDir, publicDir, publicOrigin, cookieSecure };
   const close = server.close.bind(server);
-  server.close = (...args) => { releases.close(); companion.close(); return close(...args); };
+  server.close = (...args) => { releases.close(); legacyReleases.close(); companion.close(); return close(...args); };
   server.once('close', () => db.close());
   return server;
 }
@@ -606,7 +675,7 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
   const port = Number(process.env.PORT ?? 3000);
   const host = process.env.HOST ?? '127.0.0.1';
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('PORT 必须是 1 到 65535 之间的整数。');
-  const app = createApp();
+  const app = createApp({ githubReleaseSync: environmentBoolean(process.env.GITHUB_RELEASE_SYNC, true) });
   app.listen(port, host, () => console.log(`小家已启动：http://${host.includes(':') ? `[${host}]` : host}:${port}`));
   app.on('error', (error) => { console.error('小家启动失败：', error.code ?? error.name); process.exitCode = 1; });
   let shuttingDown = false;

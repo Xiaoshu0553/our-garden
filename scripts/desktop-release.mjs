@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path';
 import contract from '../lib/release-contract.cjs';
 const directory=resolve(process.argv[2] || '.local/desktop-release');
 const {version}=JSON.parse(await readFile(new URL('../desktop/package.json',import.meta.url),'utf8'));
+const includeAndroid = process.argv.includes('--android');
 contract.versionParts(version);
 const notesFilename=`docs/releases/${version}.md`;
 let markdown;
@@ -28,6 +29,19 @@ const nativeChecks=[];
 for(const [platform,arch] of [['win32','x64'],['darwin','arm64'],['darwin','x64']]){const check=JSON.parse(await readFile(join(directory,`native-${platform}-${arch}.json`),'utf8'));if(check.desktopSmoke!=='passed'||check.version!==version||check.platform!==platform||check.arch!==arch)throw Error('Native check is missing or mismatched');nativeChecks.push(check);}
 const source=`Garden-Companion-${version}-source.tar.gz`;sums.push(`${await hash(join(directory,source))}  ${source}`);
 const release=contract.validateRelease({schemaVersion:1,version,publishedAt:new Date().toISOString(),notes,assets});
+if (includeAndroid) {
+  const { version: androidVersion } = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
+  if (androidVersion !== version) throw new Error('Android and desktop release versions must match');
+  const name = `Cyber-Home-Android-${version}.apk`;
+  const filename = join(directory, name);
+  const digest = await hash(filename);
+  const { size } = await stat(filename);
+  const apk = { url: `${contract.source}/releases/download/v${version}/${name}`, sha256: digest, size };
+  const unified = contract.validateUnifiedRelease({ ...release, assets: { ...release.assets, android: apk } });
+  await writeFile(join(directory, 'release.json'), JSON.stringify(unified, null, 2) + '\n');
+  names.push(['android', name]);
+  sums.push(`${digest}  ${name}`);
+}
 await writeFile(join(directory,'desktop-release.json'),JSON.stringify(release,null,2)+'\n');
 await writeFile(join(directory,'SHA256SUMS.txt'),sums.join('\n')+'\n');
 await writeFile(join(directory,`verification-${version}.json`),JSON.stringify({version,sourceCommit:process.env.GITHUB_SHA||null,nativeChecks,installerAssets:names.map(([,name])=>name),macSigning:'ad-hoc; no Developer ID or notarization'},null,2)+'\n');

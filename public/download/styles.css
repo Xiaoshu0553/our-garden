@@ -1,0 +1,114 @@
+.download-header,
+.download-page {
+  width: min(900px, calc(100% - 40px));
+  margin-inline: auto;
+}
+
+.download-header {
+  display: flex;
+  padding-block: 24px;
+  border-bottom: 1px solid var(--line);
+}
+
+.download-page {
+  padding-block: 28px 42px;
+}
+
+.download-hero {
+  display: grid;
+  grid-template-columns: 1fr minmax(160px, 30%);
+  align-items: center;
+  gap: 20px;
+  margin-bottom: 28px;
+}
+
+.download-hero h1 {
+  font-size: clamp(30px, 6vw, 45px);
+  line-height: 1.3;
+}
+
+.download-hero p,
+.download-platform p {
+  color: var(--green-dark);
+  line-height: 1.7;
+}
+
+.download-hero p {
+  margin-top: 12px;
+}
+
+.download-pets {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  align-items: end;
+}
+
+.download-pets img {
+  display: block;
+  width: 113%;
+  height: auto;
+  margin-left: -6.5%;
+}
+
+.download-platforms {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.download-platform {
+  min-width: 0;
+  padding: clamp(18px, 2.8vw, 25px);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--card);
+  box-shadow: var(--shadow);
+}
+
+.download-platform h2 {
+  font-size: 22px;
+  margin-bottom: 4px;
+}
+
+.download-options {
+  display: grid;
+  gap: 10px;
+  margin-top: 18px;
+}
+
+.download-options .download-option {
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 44px;
+  padding-inline: 12px;
+  font-size: 14px;
+}
+
+.download-option span {
+  flex: none;
+  font-size: 11px;
+  letter-spacing: .04em;
+}
+
+.download-help {
+  margin-top: 12px;
+  font-size: 12px;
+}
+
+.download-release {
+  margin-top: 22px;
+  font-size: 13px;
+}
+
+@media (max-width: 780px) {
+  .download-platforms { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media (max-width: 560px) {
+  .download-header { padding-block: 16px; }
+  .download-hero,
+  .download-platforms { grid-template-columns: 1fr; }
+  .download-hero { gap: 2px; margin-bottom: 12px; }
+  .download-pets { width: 150px; justify-self: end; }
+  .download-platform { padding: 19px; }
+}
